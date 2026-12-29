@@ -5,8 +5,8 @@ function installThaiGL(){
  const measure=C.measureText,paint=C.fillText,read=C.getImageData;
  const shaped=new Map();
  const ctx=new OffscreenCanvas(96,96).getContext('2d',{willReadFrequently:true});
- const dict=new Map(), states=new WeakMap();
- const stats={known:0,matched:0,groups:0,errors:0,frames:0};
+ const dict=new Map();
+ const stats={known:0,matched:0,groups:0,errors:0,frames:0,reused:0,snapshots:0};
  const mark=/^[ัิ-ฺ็-๎ำ]$/;
  function signature(bytes,w,h,x=0,y=0,stride=w){
    let code=17;
@@ -44,15 +44,20 @@ function installThaiGL(){
    const x=Math.round(f[j+2]*side),y=Math.round(f[j+3]*side);
    const w=Math.round((f[j+12]-f[j+2])*side),h=Math.round((f[j+8]-f[j+3])*side);
    if(w<1||w>52||h<1||h>55||x<0||y<0||x+w>side||y+h>side)return;
-   return dict.get(signature(pix,w,h,x,y,side));
+   const key=((x*side+y)*64+w)*64+h;
+   const map=pix.matches;
+   if(map.has(key))return map.get(key);
+   const glyph=dict.get(signature(pix,w,h,x,y,side));
+   if(map.size>=8192)map.clear();
+   map.set(key,glyph);
+   return glyph;
  }
  function plan(bytes,pix){
    const side=pix.side;
    const f=new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4);
    const list=[];
    let shift=0,prevX=-1e6,prevY=-1e6;
-   const adjusted=bytes.slice(),out=new Float32Array(adjusted.buffer);
-   list.adjusted=adjusted;
+   let out;
    for(let j=0;j+19<f.length;j+=20){
      if(f[j]!==f[j+5]||f[j+1]!==f[j+11]||f[j+10]<=f[j]||f[j+6]<=f[j+1])continue;
      const g=match(pix,f,j);
@@ -78,6 +83,7 @@ function installThaiGL(){
      if(k===j+20)continue;
      const a=shape(g.font,str);if(!a)continue;
      const x=f[j]-shift+Math.round((a.left-g.left)*scale),y=f[j+1]+Math.round((g.base-a.base)*scale);
+     if(!out){list.adjusted=bytes.slice();out=new Float32Array(list.adjusted.buffer)}
      list.push({first:j/20,end:k/20,a,x,y,scale});
      prevX=f[k-10];
      const extra=prevX-f[j+10]-(str.endsWith('ำ')?Math.max(0,a.w-(f[j+10]-f[j])):0);
@@ -92,12 +98,13 @@ function installThaiGL(){
      gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
      gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
      if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)return null;
-     const pix=new Uint8Array(side*side*4);pix.side=side;
+     const pix=new Uint8Array(side*side*4);pix.side=side;pix.matches=new Map();stats.snapshots++;
      gl.readPixels(0,0,side,side,gl.RGBA,gl.UNSIGNED_BYTE,pix);
      return pix;
    }finally{gl.bindFramebuffer(gl.FRAMEBUFFER,old);gl.deleteFramebuffer(fb)}
  }
  const proto=WebGLRenderingContext.prototype;
+ const image=proto.texImage2D,patch=proto.texSubImage2D;
  const recent=new WeakMap();
  const vertex=proto.vertexAttribPointer;
  proto.vertexAttribPointer=function(...a){
@@ -108,9 +115,34 @@ function installThaiGL(){
    const old=proto[k];
    proto[k]=function(...a){
      const result=old.apply(this,a);
-     if(a[0]===3553&&a[1]===0&&a.length>=9&&dict.size){
+     if(a[0]===3553&&a[1]===0&&dict.size){
        const tex=this.getParameter(32873);
-       if(tex&&textures.has(tex))textures.delete(tex);
+       const entry=tex&&textures.get(tex);
+       if(entry){
+         // Reuse a CPU copy when the game uploads an untransformed RGBA patch.
+         const [, ,x,y,w,h,fmt,type,bytes]=a;
+         if(k==='texSubImage2D'&&entry.pix&&fmt===6408&&type===5121&&
+           bytes instanceof Uint8Array&&w>0&&h>0&&bytes.length===w*h*4&&
+           x>=0&&y>=0&&x+w<=entry.side&&y+h<=entry.side&&
+           !this.getParameter(this.UNPACK_FLIP_Y_WEBGL)&&
+           !this.getParameter(this.UNPACK_PREMULTIPLY_ALPHA_WEBGL)&&
+           this.getParameter(this.UNPACK_ALIGNMENT)<=4){
+           const pitch=w*4;
+           for(let row=0;row<h;row++){
+             entry.pix.set(bytes.subarray(row*pitch,(row+1)*pitch),((y+row)*entry.side+x)*4);
+           }
+           entry.pix.matches.clear();
+           entry.version++;
+           if(entry.unit){
+             this.bindTexture(3553,entry.unit);
+             try{patch.apply(this,a)}finally{this.bindTexture(3553,tex)}
+           }
+         }else{
+           if(entry.unit)this.deleteTexture(entry.unit);
+           entry.pix=null;
+           textures.delete(tex);
+         }
+       }
      }
      return result;
    }
@@ -119,8 +151,8 @@ function installThaiGL(){
  const buffers=new WeakMap(),textures=new WeakMap();
  function remember(gl,target,b){
    if(target!==34962||!dict.size)return;
-   if(!(b instanceof Uint8Array)||b.length<160||b.length>1048576||b.length%4){
-     if(typeof b==='number')buffers.delete(gl.getParameter(34964));
+   if(!(b instanceof Uint8Array)||b.length<160||b.length>1048576||b.length%4||b.byteOffset%4){
+     buffers.delete(gl.getParameter(34964));
      return;
    }
    const f=new Float32Array(b.buffer,b.byteOffset,20);
@@ -128,7 +160,19 @@ function installThaiGL(){
      buffers.delete(gl.getParameter(34964));return;
    }
    const buf=gl.getParameter(gl.ARRAY_BUFFER_BINDING);
-   if(buf)buffers.set(buf,{bytes:b.slice(),cache:new WeakMap()});
+   if(!buf)return;
+   const prior=buffers.get(buf);
+   if(prior&&prior.bytes.length===b.length){
+     const prev=prior.words;
+     if(b.byteOffset%4===0){
+       const next=new Uint32Array(b.buffer,b.byteOffset,prev.length);
+       let i=0;
+       while(i<prev.length&&prev[i]===next[i])i++;
+       if(i===prev.length){stats.reused++;return}
+     }
+   }
+   const bytes=b.slice();
+   buffers.set(buf,{bytes,words:new Uint32Array(bytes.buffer),cache:new WeakMap()});
  }
  proto.bufferData=function(...args){
    const result=upload.apply(this,args);
@@ -140,45 +184,83 @@ function installThaiGL(){
    if(args[0]===34962)buffers.delete(this.getParameter(34964));
    return result;
  };
- function render(gl,args,buf,bytes,groups,tex){
-   const prev=gl.getParameter(34964),flip=gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL),alignment=gl.getParameter(gl.UNPACK_ALIGNMENT);
-   let pool=states.get(gl);
-   if(!pool){pool=new Map();states.set(gl,pool)}
-   let cursor=0;
-   const segment=(start,end)=>{if(end>start)draw.call(gl,4,(end-start)*6,5123,start*12)};
-   gl.bindBuffer(34962,buf);
-   try{
-     gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);if(flip)gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
-     for(const {first,end,a,x,y,scale} of groups){
-       const j=first*80,q=new Float32Array(groups.adjusted.buffer,j,20);
-       for(let v=0;v<4;v++){
-         q[v*5]=x+(v>=2?a.w*scale:0);q[v*5+1]=y+(v%2?a.h*scale:0);
-         q[v*5+2]=v>=2?1:0;q[v*5+3]=v%2;
-       }
+ // Preserve the game's atlas in the upper half. Store shaped clusters below it.
+ // This keeps the original index buffer, colors, blending and clipping intact.
+ function position(entry,groups){
+   const n=entry.side;
+   const out=new Float32Array(groups.adjusted.buffer);
+   for(let i=3;i<out.length;i+=5)out[i]*=.5;
+   for(const {first,end,a,x,y,scale} of groups){
+     const slot=entry.slots.get(a.id);
+     for(let v=0;v<4;v++){
+       const j=first*20+v*5,r=v>=2?a.w:0,b=v%2?a.h:0;
+       out[j]=x+r*scale;out[j+1]=y+b*scale;
+       out[j+2]=(slot.u+r)/n;out[j+3]=(slot.v+b)/(2*n);
      }
-     sub.call(gl,34962,0,groups.adjusted);
-     for(const {first,end,a} of groups){
-       segment(cursor,first);
-       let unit=pool.get(a.id);
-       if(!unit){
-         if(pool.size>=512){
-           const firstKey=pool.keys().next().value;
-           gl.deleteTexture(pool.get(firstKey));pool.delete(firstKey);
-         }
-         unit=gl.createTexture();pool.set(a.id,unit);gl.bindTexture(3553,unit);
-         gl.texParameteri(3553,10241,9729);gl.texParameteri(3553,10240,9729);
-         gl.texParameteri(3553,10242,33071);gl.texParameteri(3553,10243,33071);
-         gl.texImage2D(3553,0,6408,a.w,a.h,0,6408,5121,new Uint8Array(a.im.data.buffer));
-       }else gl.bindTexture(3553,unit);
-
-       try{segment(first,first+1)}finally{
-         gl.bindTexture(3553,tex);
-       }
-       cursor=end;stats.groups++;
-     }
-     segment(cursor,args[1]/6);
-   }finally{sub.call(gl,34962,0,bytes.subarray(0,groups.adjusted.length));gl.bindBuffer(34962,prev);gl.bindTexture(3553,tex);gl.pixelStorei(gl.UNPACK_ALIGNMENT,alignment);if(flip)gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true)}
+     // The remaining quads in a shaped cluster become zero-area triangles.
+     out.fill(0,(first+1)*20,end*20);
+   }
  }
+ function batch(gl,entry,groups,source){
+   const n=entry.side;
+   if(!entry.unit&&n*2>gl.getParameter(gl.MAX_TEXTURE_SIZE))return false;
+   if(entry.slots && groups.every(g=>entry.slots.has(g.a.id))){
+     position(entry,groups);return true;
+   }
+   if(entry.slots&&entry.y+entry.line+48>=2*n){
+     gl.deleteTexture(entry.unit);entry.unit=null;entry.slots=null;entry.version++;
+   }
+   const flip=gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
+   const align=gl.getParameter(gl.UNPACK_ALIGNMENT);
+   const premul=gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+   try{
+     if(flip)gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+     if(premul)gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
+     if(align!==4)gl.pixelStorei(gl.UNPACK_ALIGNMENT,4);
+     if(!entry.unit){
+       const filter=gl.getTexParameter(3553,10240);
+       entry.unit=gl.createTexture();
+       gl.bindTexture(3553,entry.unit);
+       gl.texParameteri(3553,10241,filter);gl.texParameteri(3553,10240,filter);
+       gl.texParameteri(3553,10242,33071);gl.texParameteri(3553,10243,33071);
+       image.call(gl,3553,0,6408,n,n*2,0,6408,5121,null);
+       patch.call(gl,3553,0,0,0,n,n,6408,5121,entry.pix);
+       entry.slots=new Map();entry.x=1;entry.y=n+1;entry.line=0;
+     }else gl.bindTexture(3553,entry.unit);
+     for(const {a} of groups){
+       let slot=entry.slots.get(a.id);
+       if(!slot){
+         if(entry.x+a.w>=n){entry.x=1;entry.y+=entry.line+2;entry.line=0}
+         if(entry.y+a.h>=2*n)return false;
+         slot={u:entry.x,v:entry.y};
+         patch.call(gl,3553,0,slot.u,slot.v,a.w,a.h,6408,5121,new Uint8Array(a.im.data.buffer));
+         entry.slots.set(a.id,slot);entry.x+=a.w+2;entry.line=Math.max(entry.line,a.h);
+       }
+     }
+     position(entry,groups);
+     return true;
+   }finally{
+     gl.bindTexture(3553,source);
+     if(flip)gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+     if(premul)gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
+     if(align!==4)gl.pixelStorei(gl.UNPACK_ALIGNMENT,align);
+   }
+ }
+ function render(gl,args,buf,cache,tex){
+   const prev=gl.getParameter(34964);
+   if(prev!==buf)gl.bindBuffer(34962,buf);
+   try{
+     gl.bindTexture(3553,cache.entry.unit);
+     sub.call(gl,34962,0,cache.groups.adjusted);
+     draw.apply(gl,args);
+     stats.groups+=cache.groups.length;
+   }finally{
+     sub.call(gl,34962,0,cache.original);
+     if(prev!==buf)gl.bindBuffer(34962,prev);
+     gl.bindTexture(3553,tex);
+   }
+ }
+
  let enabled=true;
  function handle(gl,a){
    if(!enabled||!recent.get(gl)||!dict.size||a[0]!==4||a[2]!==5123||a[3]!==0||a[1]<12||a[1]%6)return false;
@@ -202,18 +284,22 @@ function installThaiGL(){
      rec.side=side;
    }
    let entry=textures.get(tex);
-   if(!entry||entry.rev!==stats.known||entry.side!==side){
-     entry={rev:stats.known,side,pix:snapshot(gl,tex,side)};textures.set(tex,entry);
+   if(!entry||entry.side!==side){
+     if(entry?.unit)gl.deleteTexture(entry.unit);
+     entry={version:0,rev:stats.known,side,pix:snapshot(gl,tex,side)};textures.set(tex,entry);
    }
    if(!entry.pix)return false;
+   if(entry.rev!==stats.known){entry.rev=stats.known;entry.pix.matches.clear()}
    let cache=rec.cache.get(tex);
-   if(!cache||cache.entry!==entry||cache.count!==a[1]){
-     const groups=plan(rec.bytes.subarray(0,a[1]/6*80),entry.pix);
-     cache={entry,groups,count:a[1]};rec.cache.set(tex,cache);
+   if(!cache||cache.entry!==entry||cache.version!==entry.version||cache.rev!==entry.rev||cache.count!==a[1]){
+     const original=rec.bytes.subarray(0,a[1]/6*80);
+     const groups=plan(original,entry.pix);
+     if(groups.length&&!batch(gl,entry,groups,tex))groups.length=0;
+     cache={entry,version:entry.version,rev:entry.rev,groups,original,count:a[1]};rec.cache.set(tex,cache);
      stats.matched+=groups.length;
    }
    if(!cache.groups.length)return false;
-   stats.side=side;render(gl,a,buf,rec.bytes,cache.groups,tex);stats.frames++;return true;
+   stats.side=side;render(gl,a,buf,cache,tex);stats.frames++;return true;
  }
  proto.drawElements=function(...a){
    try{if(handle(this,a))return}catch{stats.errors++;enabled=false}
@@ -301,18 +387,6 @@ function installThaiGL(){
    }else runs.delete(ctx);
    return original.apply(ctx,args);
  }
- for(const GL of [window.WebGLRenderingContext,window.WebGL2RenderingContext]){
-   if(!GL)continue;
-   for(const name of ['texImage2D','texSubImage2D']){
-     const orig=GL.prototype[name];
-     GL.prototype[name]=function(...args){
-       stats.webgl++;
-       if(sources.has(args[args.length-1]))stats.uploads++;
-       return orig.apply(this,args);
-     };
-   }
- }
-
  for(const cls of [window.CanvasRenderingContext2D,window.OffscreenCanvasRenderingContext2D]){
    if(!cls)continue;
    const proto=cls.prototype;

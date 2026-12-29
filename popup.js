@@ -29,6 +29,8 @@ async function save(){
  'ภาพอักษรไทย  '+s.known+'   •   ขนาดที่จับคู่  '+(s.side||'–'),
  'กลุ่มสระที่จับคู่ได้  '+s.matched,
  'วาดกลุ่มอักษรผ่าน WebGL  '+s.groups,
+ 'ชุดที่รวมการวาด  '+s.frames,
+ 'อ่านภาพฟอนต์จาก GPU  '+s.snapshots,
  'ข้อผิดพลาด  '+s.errors
  ].join('\n');
 })();
