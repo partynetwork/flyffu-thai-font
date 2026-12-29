@@ -1,0 +1,20 @@
+<!doctype html><html lang="th"><meta charset="utf-8">
+<style>
+body{width:312px;margin:0;background:#101b31;color:#f3f6fb;font:15px/1.6 Tahoma,sans-serif;padding:12px}
+header{color:#79edd5;font-weight:bold;font-size:18px}label{display:block;margin-top:5px}
+select{width:100%;font:inherit;padding:5px;border-radius:6px}
+#sample{background:#060d19;color:#d7f884;padding:9px 10px;border-radius:6px;line-height:2;margin-top:12px}
+#note{color:#ffdb88;margin:9px 0}small,details{color:#b4c6e6;font-size:13px}pre{font:inherit;white-space:pre-wrap}
+</style>
+<header>Flyff Thai Render · 0.9</header>
+<label>ขนาดภาษาไทย<select id="size">
+<option value="100">100%</option><option value="110">110%</option><option value="120" selected>120% (แนะนำ)</option><option value="130">130%</option><option value="140">140%</option></select></label>
+<label>ตำแหน่งสระและวรรณยุกต์<select id="layout">
+<option value="auto">จัดคำไทยด้วย WebGL</option>
+<option value="safe">เก็บสระไว้ในช่องเดิม (แบบ 0.5)</option>
+</select></label>
+<div id="sample">กำ น้ำ กุ้ง ปี่ สวัสดีครับ</div>
+<small>ตัวอย่างขนาด • ในเกมระยะสระอาจต่างออกไป</small>
+<div id="note"></div>
+<details open><summary>ข้อมูลการวาดในหน้าเกม</summary><pre id="report">เปิดจากแท็บเกมหลังโหลดใหม่</pre></details>
+<script src="popup.js"></script></html>
